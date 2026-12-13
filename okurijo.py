@@ -1,25 +1,28 @@
 # -*- coding: utf-8 -*-
-"""送り状PDF（仮納品書＋送り状を1枚にスキャンしたもの）から届先を読む。
+"""送り先の決め方。仮納品書のタブごとに、送り先の初期値を決める（画面の「送り先の確認」の表で直せる）。
 
-1ページの作り: 上半分＝仮納品書（横書き）、下半分＝西濃の送り状（90度回っている。向きはページで違う）。
-読み取り（OCR）は差し替えられるようにし、ここには「読めた文字から届先を決めるルール」だけを置く。
-ocr は画像をまとめて受け取り、画像ごとの読めた文字を返す関数（本番は一覧表のGAS経由の Google ドライブの文字読み取り）。
-AI は使わない。読み間違いは得意先名などの候補に寄せ、寄せられなければ人の確認に回す。
+2026-12-11 先方: 薬事のチェックの基準は送り状の宛先。送り状PDFの読み取りは「読めない」「読み間違い」が多く
+（11/27〜12/11 で送り先を変えた21件のうち17件が誤り）、やめた。代わりに、総務の方が運賃請求のために出している
+西濃の出荷データ（CSV）の「お届け先」を使う。
+2026-12-13 に 8/21〜10/6 の仮納品書177タブで確かめた: 仮納品書の日付は西濃の「出荷予定日」と合う（162件。印刷日は59件）。
+宛先が届け先にあるもの162、荷送人から届け先が1つに決まるもの8（得意先の倉庫あての出荷）、間違いは0。
+
+決め方（上が優先）
+1. 西濃のデータで、その日の届け先に仮納品書の宛先がある → 宛先のまま
+   無ければ、荷送人が宛先かタブ名の出荷を探し、届け先が1つに決まればそれ（例 荷送人＝得意先 → 届け先＝その倉庫）
+2. 一覧表の「送り先の読み替え」（仮納品書の宛先 → いつもの届け先。先方が足せる）
+3. どれでもなければ仮納品書の宛先
 """
+import csv
 import difflib
+import io
 import re
 import unicodedata
 
-LABEL_TOP = 0.54        # ページの高さのうち、ここから下が送り状（10/5・10/6 の実物で確認）
-SNAP_MIN = 0.72         # 候補に寄せるときの一致率の下限
-SAME_MIN = 0.80         # 宛先と届先を「同じ」と見る一致率の下限
+import engine
 
-_ANCHORS = re.compile(r"送り状|受領票|元払|一般|TEL|出荷日|配達|取扱")
-_NOT_NAME = re.compile(
-    r"送り状|受領票|元払|一般|TEL|TE1|出荷日|配達|取扱|注意|指定|お届|届け|依頼|荷送|問合|問い合|受付|受領|西濃|運輸|"
-    r"個口|記事|品名|重量|サンブルーム|午前|午後|月\d|\d月|年\d|\d年|〒|万円|保険|運賃|^化粧品$|^資材$|^様$"
-)
-_ADDRESS = re.compile(r"(都|道|府|県).*(市|区|町|村|郡)|\d+[-ー－−]\d+")
+SAME_MIN = 0.80         # 宛先と届け先を「同じ」と見る一致率の下限
+
 _CORP = re.compile(r"株式会社|有限会社|合同会社|合資会社|\(株\)|\(有\)|㈱|㈲")
 
 
@@ -46,223 +49,163 @@ def ratio(a, b):
     return r
 
 
-def clean_line(t):
-    """OCRの行の前後に付くゴミ（罫線の読み間違いなど）を外す"""
-    t = unicodedata.normalize("NFKC", str(t or "")).replace(" ", "")
-    t = re.sub(r"^[^\w(（]+", "", t)
-    t = re.sub(r"[^\w)）]+$", "", t)
-    return re.sub(r"様$", "", t)
+# ===================== 西濃の出荷データ（CSV） =====================
+# 西濃のシステムから出したもの。cp932・45列。11月分は見出しあり、10月分は見出しなし（列の並びは同じ）。
+# 見出しがあれば名前で列を探し、無ければこの位置で読む
+SEINO_COLS = {"出荷予定日": 0, "お問合せ番号": 2, "荷送人名称": 10, "お届け先名称1": 18, "お届け先名称2": 19}
+SEINO_WIDTH = 45
 
 
-def label_score(lines):
-    """送り状として正しい向きで読めているほど大きくなる（向きの判定用）"""
-    return sum(1 for r in lines if _ANCHORS.search(unicodedata.normalize("NFKC", r["t"])))
+def _decode(b):
+    for enc in ("cp932", "utf-8-sig"):
+        try:
+            return b.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("文字コードが読めません")
 
 
-def _is_name_like(t):
-    if len(norm(t)) < 2 or _NOT_NAME.search(t) or _ADDRESS.search(t):
-        return False
-    digits = sum(c.isdigit() for c in t)
-    return digits <= len(t) * 0.3
+def _nfkc(s):
+    return unicodedata.normalize("NFKC", str(s or "")).strip()
 
 
-def snap(name, candidates):
-    """読み取った名前を候補（その日の宛先・得意先名・過去の直送先）に寄せる。返り値: (候補, 一致率)。寄せられなければ (name, 0)"""
-    best, best_r = name, 0.0
-    for c in candidates:
-        r = ratio(name, c)
-        if r > best_r:
-            best, best_r = c, r
-    return (best, best_r) if best_r >= SNAP_MIN else (name, 0.0)
-
-
-def judge(atena, todoke):
-    """仮納品書の宛先と送り状の届先を比べる。返り値: '同じ' / '違う' / '読めない'"""
-    if not todoke:
-        return "読めない"
-    return "同じ" if ratio(atena, todoke) >= SAME_MIN else "違う"
-
-
-def match_tab(lines, tabs):
-    """仮納品書（上半分）のOCR結果を、Excel のタブと結び付ける。宛先と、品名・ロットが読めた割合で点を付ける。
-    同じ宛先のタブが2つあっても品名で分かれる。tabs: [{"タブ", "宛先", "品": [{"製品名", "Lot"}]}]
-    返り値: (タブ, 点)。どのタブにも合わなければ (None, 点)"""
-    text = norm("".join(r["t"] for r in lines))
-    def hit(word):
-        w = norm(word)
-        if len(w) < 2:
-            return False
-        if w in text:
-            return True
-        return any(ratio(word, r["t"]) >= SNAP_MIN for r in lines)
-    best, best_score = None, 0.0
-    for tab in tabs:
-        items = tab.get("品") or []
-        found = sum(1 for it in items if hit(it.get("製品名", "")) or hit(it.get("Lot", "")))
-        score = (1.0 if hit(tab.get("宛先", "")) else 0.0) + (found / len(items) if items else 0.0)
-        if score > best_score:
-            best, best_score = tab, score
-    return (best, best_score) if best_score >= 1.0 else (None, best_score)
-
-
-# ===================== Google ドライブの文字読み取り（文字だけで行の大きさは取れない）向け =====================
-# 2026-11-08 の試験: 届先は「〒の行の次の行」と「お届け先」欄に出る。向きが合わないと長い片仮名が化けるので2向きを読む。
-_POSTAL = re.compile(r"(〒|T)\s?\d{3}-?\d{4}")
-MAX_PAGES = 40
-
-
-def text_lines(text):
-    """OCRの文字を行のリストに（match_tab・label_score に渡せる形）"""
-    return [{"t": l.strip(), "h": 0} for l in str(text or "").splitlines() if l.strip()]
-
-
-def todoke_lines(text):
-    """送り状のOCRの文字から、届先らしい行を集める（〒の行の次にある名前らしい行／「お届け先」欄の文字）"""
-    lines = [l["t"] for l in text_lines(text)]
-    out = []
-    for i, l in enumerate(lines):
-        n = unicodedata.normalize("NFKC", l)
-        if _POSTAL.search(n):   # 次の3行のうち名前らしい行を2つまで（読み違いのゴミが先に来ることがある）
-            got = 0
-            for j in range(i + 1, min(i + 4, len(lines))):
-                t = clean_line(lines[j])
-                if _is_name_like(t):
-                    out.append(t)
-                    got += 1
-                    if got == 2:
-                        break
-        m = re.match(r"^お届け?先(.+)$", n.replace(" ", ""))
-        if m and len(norm(m.group(1))) >= 2:
-            out.append(clean_line(m.group(1)))
+def read_seino(files):
+    """西濃の出荷データを読む。files: [(ファイル名, bytes)]。
+    返り値: [{"日付": "YYYY-MM-DD", "荷送人", "届け先", "送り状番号", "ファイル"}]（送り状番号が同じ行は1つにする）。
+    西濃のデータの形でないファイルは ValueError（ファイル名つき）"""
+    out, seen = [], set()
+    for name, data in files:
+        try:
+            rows = list(csv.reader(io.StringIO(_decode(data))))
+        except (ValueError, csv.Error) as e:
+            raise ValueError("%s: 読めません（%s）" % (name, e))
+        col, start = dict(SEINO_COLS), 0
+        if rows and rows[0] and not re.fullmatch(r"\d{8}", _nfkc(rows[0][0])):
+            hdr = [_nfkc(h) for h in rows[0]]
+            missing = [k for k in col if k not in hdr]
+            if missing:
+                raise ValueError("%s: 西濃の出荷データの見出し（%s）がありません。運賃請求に使っている「西濃　…(鷺洲).csv」"
+                                 "「(西九条).csv」を入れてください" % (name, "・".join(missing)))
+            col = {k: hdr.index(k) for k in col}
+            start = 1
+        need = max(col.values())
+        n = 0
+        for r in rows[start:]:
+            # 見出しの無いファイルは列の位置で読むので、日付で始まる行は西濃の形（45列・お問合せ番号が数字）かを1行ずつ確かめる
+            if not start and r and re.fullmatch(r"\d{8}", _nfkc(r[0])) and (
+                    len(r) != SEINO_WIDTH or not re.fullmatch(r"\d{4,}", _nfkc(r[SEINO_COLS["お問合せ番号"]]))):
+                raise ValueError("%s: 見出しの無い西濃の出荷データは%d列で、3列目がお問合せ番号のはずです（この形ではないため読みません）"
+                                 % (name, SEINO_WIDTH))
+            if len(r) <= need:
+                continue
+            d = _nfkc(r[col["出荷予定日"]])
+            if not re.fullmatch(r"\d{8}", d):
+                continue
+            no = _nfkc(r[col["お問合せ番号"]])
+            n += 1
+            if no and no in seen:
+                continue
+            seen.add(no)
+            to = " ".join(x for x in (_nfkc(r[col["お届け先名称1"]]), _nfkc(r[col["お届け先名称2"]])) if x)
+            out.append({"日付": "%s-%s-%s" % (d[:4], d[4:6], d[6:]), "荷送人": _nfkc(r[col["荷送人名称"]]),
+                        "届け先": to, "送り状番号": no, "ファイル": name})
+        if not n:
+            raise ValueError("%s: 西濃の出荷データとして読める行がありません" % name)
     return out
 
 
-def pick_todoke_text(text, candidates):
-    """文字だけの読み取り結果から届先を決める。既知の名前に一番よく寄る行を使う。
-    返り値: (名前, 一致率。既知の名前でなければ 0)"""
-    raws = todoke_lines(text)
-    best, best_r = "", 0.0
-    for r in raws:
-        name, ratio_ = snap(r, candidates)
-        if ratio_ > best_r:
-            best, best_r = name, ratio_
-    if best_r:
-        return best, best_r
-    return (raws[0] if raws else ""), 0.0
+def tidy_dest(s):
+    """西濃の届け先を送り先の表示に（㈱に縮める・「ご担当者様」を外す）"""
+    s = re.sub(r"\s*(ご担当者様|ご担当者|ご担当様)\s*$", "", _nfkc(s))
+    return engine._disp_dest(s)
 
 
-def page_images(pdf_bytes, dpi=300):
-    """PDFの各ページから、上半分（仮納品書）と、送り状を90度・270度に回した白黒PNG（base64）を作る"""
-    import base64
-    import io
-    import fitz
-    from PIL import Image
-
-    def png(im):
-        buf = io.BytesIO()
-        im.save(buf, "PNG", optimize=True)
-        return base64.b64encode(buf.getvalue()).decode("ascii")
-
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    if doc.page_count > MAX_PAGES:
-        raise ValueError("送り状PDFは %d ページまでにしてください（%d ページあります）" % (MAX_PAGES, doc.page_count))
-    pages = []
-    for i, page in enumerate(doc):
-        W, H = page.rect.width, page.rect.height
-
-        def crop(rect):
-            pm = page.get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72), clip=rect, colorspace=fitz.csGRAY)
-            im = Image.frombytes("L", (pm.width, pm.height), pm.samples)
-            return im.point(lambda v: 255 if v > 128 else 0).convert("1")
-
-        top = crop(fitz.Rect(0, 0, W, H * LABEL_TOP))
-        label = crop(fitz.Rect(0, H * LABEL_TOP, W, H))
-        pages.append({"page": i + 1, "top": png(top),
-                      "l90": png(label.rotate(-90, expand=True)), "l270": png(label.rotate(-270, expand=True))})
-    return pages
-
-
-def tabs_from_items(items):
-    """仮納品書の明細（engine.parse_karinouhin の結果）から、タブごとの宛先と品名・ロットをまとめる"""
+# ===================== 送り先の確認の表 =====================
+def tab_list(items):
+    """仮納品書の明細（engine.parse_karinouhin の結果に「ファイル」を付けたもの）→ (ファイル, タブ) ごとの行"""
     tabs = {}
     for it in items:
-        t = tabs.setdefault(it["シート"], {"タブ": it["シート"], "宛先": it.get("発送先", ""), "品": []})
-        t["品"].append({"製品名": it["製品名"], "Lot": it.get("Lot", "")})
+        k = (it.get("ファイル", ""), it.get("シート", ""))
+        if k not in tabs:
+            d = it.get("日付")
+            tabs[k] = {"ファイル": k[0], "タブ": k[1], "出荷日": d.isoformat() if d else "",
+                       "仮納品書の宛先": engine._disp_dest(it.get("発送先", ""))}
     return list(tabs.values())
 
 
-def read_okurijo(pdfs, tabs, ocr, extra_candidates=(), progress=None):
-    """送り状PDFを読む。pdfs は [(ファイル名, bytes)]（得意先ごとに分かれたPDFを複数。2026-11-10）か、bytes 1つ。
-    ocr(images, want_candidates) は {"texts": {key: 文字}, "candidates": [...]} を返す関数。
-    返り値: ページごとの行 [{"ファイル", "ページ", "タブ", "仮納品書の宛先", "送り状の届先", "一致率", "判定"}]（ページはファイルごとに1から）"""
-    if isinstance(pdfs, (bytes, bytearray)):
-        pdfs = [("", pdfs)]
-    import fitz
-    total = 0
-    for _, b in pdfs:
-        total += fitz.open(stream=b, filetype="pdf").page_count
-    if total > MAX_PAGES:
-        raise ValueError("送り状PDFは合わせて %d ページまでにしてください（%d ページあります）" % (MAX_PAGES, total))
-    pages = [dict(p, file=name, fi=fi) for fi, (name, b) in enumerate(pdfs) for p in page_images(b)]
-    cands = None
-    rows = []
-    for k, p in enumerate(pages):
-        if progress:
-            progress(k, len(pages))
-        n = p["page"]
-        tag = ("p%d" % n) if p["fi"] == 0 else ("f%d_p%d" % (p["fi"], n))   # ファイルが違えば同じページ番号でも別のキー
-        imgs = [{"key": "%s_%s" % (tag, x), "data": p[x]} for x in ("top", "l90", "l270")]
-        res = ocr(imgs, cands is None)
-        texts = res.get("texts", {})
-        if cands is None:
-            seen, cands = set(), []
-            for c in [t["宛先"] for t in tabs] + list(res.get("candidates") or []) + list(extra_candidates):
-                c = str(c or "").strip()
-                if c and c not in seen:
-                    seen.add(c)
-                    cands.append(c)   # その日の宛先を先に置く（同じ一致率ならこちらを選ぶ）
-        tab, _ = match_tab(text_lines(texts.get("%s_top" % tag, "")), tabs)
-        best = None   # 2向きのうち、既知の名前に一番よく寄る方（同じなら送り状らしく読めた方）
-        for x in ("l90", "l270"):
-            t = texts.get("%s_%s" % (tag, x), "")
-            name, r = pick_todoke_text(t, cands)
-            key = (r, label_score(text_lines(t)))
-            if name and (best is None or key > best[0]):
-                best = (key, name, r)
-        name, r = (best[1], best[2]) if best else ("", 0.0)
-        atena = tab["宛先"] if tab else ""
-        rows.append({"ファイル": p["file"], "ページ": n, "タブ": tab["タブ"] if tab else "", "仮納品書の宛先": atena,
-                     "送り状の届先": name, "一致率": round(r, 2),
-                     "判定": ("タブ不明" if not tab else judge(atena, name))})
-    return rows
+def parse_rules(rows):
+    """一覧表の「送り先の読み替え」の行（[{"仮納品書の宛先", "送り先", "メモ"}]）→ 使える行だけ（宛先が2文字以上）"""
+    out = []
+    for r in rows or []:
+        key, dest = str(r.get("仮納品書の宛先") or "").strip(), str(r.get("送り先") or "").strip()
+        if len(norm(key)) >= 2 and dest:
+            out.append({"宛先": key, "送り先": dest, "メモ": str(r.get("メモ") or "").strip()})
+    return out
 
 
-def default_dest(row):
-    """確認の表に最初から入れておく送り先。同じ・読めない → 仮納品書の宛先／違う → 送り状の届先"""
-    if row.get("判定") == "違う" and row.get("送り状の届先"):
-        return row["送り状の届先"]
-    return row.get("仮納品書の宛先", "")
+def _rule_for(atena, rules):
+    a = norm(atena)
+    for r in rules:
+        if norm(r["宛先"]) in a:
+            return r
+    return None
 
 
-def decide(rows):
-    """確認の表（画面で直したあとの行）から、タブごとの送り先とメモを決める。返り値: {タブ: {"送り先", "メモ"}}。
-    仮納品書の宛先と同じなら engine 側で何もしない（メモも付かない）。
-    読み取った名前が既知の名前でなく（一致率0）、そのまま使ったときは「確かめてください」を付ける。"""
-    by_tab = {}
-    for r in rows:
-        tab = str(r.get("タブ") or "").strip()
-        name = str(r.get("送り先") or "").strip()
-        if tab and name:
-            by_tab.setdefault(tab, []).append((name, r))
+def _tab_base(tab):
+    return re.sub(r"\s*[(（]\s*\d+\s*[)）]\s*$", "", str(tab or ""))
+
+
+def suggest(tabs, shipments=None, rules=None):
+    """タブごとの送り先の初期値と根拠を決める。返り値: tabs の各行に「送り先」「根拠」を足したもの"""
+    out = []
+    for t in tabs:
+        atena, dest, why = t["仮納品書の宛先"], t["仮納品書の宛先"], ""
+        decided = False
+        if shipments:
+            day = [s for s in shipments if s["日付"] == t["出荷日"]]
+            if not day:
+                why = "西濃のデータにこの日の出荷が無い"
+            elif any(ratio(atena, s["届け先"]) >= SAME_MIN for s in day):
+                why, decided = "西濃のデータと同じ", True
+            else:
+                base = _tab_base(t["タブ"])
+                frm = [s for s in day if ratio(atena, s["荷送人"]) >= SAME_MIN or ratio(base, s["荷送人"]) >= SAME_MIN]
+                tos = []
+                for s in frm:
+                    if norm(s["届け先"]) not in [norm(x["届け先"]) for x in tos]:
+                        tos.append(s)
+                if len(tos) == 1:
+                    dest, why, decided = tidy_dest(tos[0]["届け先"]), "西濃のデータ・荷送人 %s" % engine._disp_dest(tos[0]["荷送人"]), True
+                elif tos:
+                    why = "西濃のデータでは決まらない（候補：%s）" % "／".join(tidy_dest(s["届け先"]) for s in tos[:4])
+                else:
+                    why = "西濃のデータに無い"
+        if not decided:
+            r = _rule_for(atena, rules or [])
+            if r:
+                dest = r["送り先"]
+                why = "送り先の読み替え" + ("・%s" % r["メモ"] if r["メモ"] else "")
+        out.append(dict(t, 送り先=dest, 根拠=why))
+    return out
+
+
+def to_override(rows, edited_dests, touched=()):
+    """確認の表（suggest の結果）と、画面で直したあとの送り先 → engine.apply_dest_override に渡す形
+    {(ファイル, タブ): {"送り先", "メモ"}}。
+    仮納品書の宛先から変えたタブと、画面で直したタブ（touched＝この画面で一度でも直した (ファイル, タブ)。
+    直したあと宛先に戻した場合も一覧表を戻すため）だけを入れる。入ったタブは、一覧表の登録済みの行の送り先も直す"""
     out = {}
-    for tab, items in by_tab.items():
-        names = []
-        for name, _ in items:
-            if name not in names:
-                names.append(name)
-        atena = items[0][1].get("仮納品書の宛先", "")
-        memo = ("仮納品書の宛先：%s（送り状の届先を送り先にした）" % atena) if atena else "送り状の届先を送り先にした"
-        if any(not r.get("一致率") and name == r.get("送り状の届先") and r.get("判定") == "違う" for name, r in items):
-            memo += " / 送り状の読み取りを確かめてください"
-        out[tab] = {"送り先": "／".join(names), "メモ": memo}
+    for r, ed in zip(rows, edited_dests):
+        dest = str(ed if ed is not None else "").strip()
+        if not dest:
+            continue
+        atena = r["仮納品書の宛先"]
+        by_hand = norm(dest) != norm(r["送り先"])
+        if not by_hand and norm(dest) == norm(atena) and (r["ファイル"], r["タブ"]) not in set(touched):
+            continue
+        why = "画面で直した" if by_hand else (r.get("根拠") or "")
+        out[(r["ファイル"], r["タブ"])] = {
+            "送り先": dest,
+            "メモ": ("仮納品書の宛先：%s（%s）" % (engine._clean_dest(atena), why)) if why else ("仮納品書の宛先：%s" % engine._clean_dest(atena)),
+        }
     return out

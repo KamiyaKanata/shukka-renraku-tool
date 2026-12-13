@@ -485,14 +485,19 @@ def aggregate(items, by_sheet=True):
                         "cases": defaultdict(float), "数量欠落": False,
                         "発送先": it.get("発送先", ""),   # 配送先（〇〇御中）
                         "発送先一覧": [],                  # 合算した行の宛先すべて（印刷シートの送り先用）
-                        "送り先メモ": "",                   # 送り状の届先を使ったときの元の宛先など
+                        "送り先メモ": "",                   # 送り先を仮納品書の宛先から変えたときの元の宛先など
+                        "送り先を直した": False,            # 確認の表で送り先を決めた（一覧表の登録済みの行も直す）
+                        "二重メモ": "",                     # 二重の可能性（同じ製品・ロット・送り先が別のタブにも）
                         "得意先": it.get("シート", "")}   # 得意先（仮納品書のシート名）
         if not agg[key]["発送先"] and it.get("発送先"):
             agg[key]["発送先"] = it["発送先"]
         if it.get("発送先") and it["発送先"] not in agg[key]["発送先一覧"]:
             agg[key]["発送先一覧"].append(it["発送先"])
-        if it.get("送り先メモ") and it["送り先メモ"] not in agg[key]["送り先メモ"]:
-            agg[key]["送り先メモ"] = " / ".join(x for x in (agg[key]["送り先メモ"], it["送り先メモ"]) if x)
+        for f in ("送り先メモ", "二重メモ"):
+            if it.get(f) and it[f] not in agg[key][f]:
+                agg[key][f] = " / ".join(x for x in (agg[key][f], it[f]) if x)
+        if it.get("送り先を直した"):
+            agg[key]["送り先を直した"] = True
         q = it["数量"]
         if q is None:
             agg[key]["数量欠落"] = True   # 数量が空の明細あり → 後段で要確認
@@ -601,6 +606,8 @@ def build_records(agg, master_index):
                 flags.append("一部明細で数量が空（要確認）")
             if chosen and "原料" in (chosen.get("シート") or ""):  # マスタの原料タブ一致＝原料 → 載せない
                 continue
+        if a.get("二重メモ"):
+            flags.append(a["二重メモ"])
         tanka = chosen["単価"] if chosen else None
         records.append({
             "製品名": a["製品名"], "name_main": name_main, "容量": yoryo, "bulk": bulk,
@@ -611,6 +618,7 @@ def build_records(agg, master_index):
             "商品CD": chosen["商品CD"] if chosen else "",
             "試作番号": chosen["試作番号"] if chosen else "",
             "単価": int(tanka) if tanka else None,
+            "送り先を直した": bool(a.get("送り先を直した")),
             "要確認": bool(flags),
             "メモ": " / ".join([x for x in flags + [note, (chosen or {}).get("メモ", ""), a.get("送り先メモ", "")] if x]),
         })
@@ -641,7 +649,7 @@ def _qty_disp(rec):
     return ("%skg" % v) if rec["bulk"] else v
 
 def okurisaki(rec):
-    """送り先（薬事に渡す出荷連絡表に載せる）。送り状を読めるまでは仮納品書の宛先。合算行は「／」でつなぐ。"""
+    """送り先（薬事に渡す出荷連絡表に載せる）。画面の「送り先の確認」で決めた値（直さなければ仮納品書の宛先）。合算行は「／」でつなぐ。"""
     names, seen = [], set()
     for d in (rec.get("発送先一覧") or [rec.get("発送先", "")]):
         c, k = _disp_dest(d), _clean_dest(d)   # 表示は㈱つき。重なりは法人格を外して判定
@@ -840,24 +848,61 @@ def ichiran_rows(groups, items, date_override=""):
                 "送り先": okurisaki(r),
                 "商品CD": _pad_cd(r["商品CD"]), "試作番号": r["試作番号"],
                 "要確認": " / ".join(notes),
+                "送り先を直す": bool(r.get("送り先を直した")),   # 登録済みの行なら、一覧表の送り先をこの値に直す（GAS v1.9）
             })
     return rows, ""
 
 # ================= 一括処理 =================
 def apply_dest_override(items, dest_override):
-    """送り状から決めた送り先でタブの宛先を置き換える。dest_override: {仮納品書のシート名: {"送り先": 名前, "メモ": 文}}。
-    仮納品書の宛先と違うときだけメモ（例「仮納品書の宛先：○○」）を残す。返り値: 置き換えた明細の数"""
+    """画面の「送り先の確認」で決めた送り先でタブの宛先を置き換える。
+    dest_override: {(ファイル名, 仮納品書のシート名): {"送り先": 名前, "メモ": 文}}（okurijo.to_override の結果）。
+    ファイルも見るので、別のファイル（別の日）に同じ名前のタブがあっても混ざらない。
+    仮納品書の宛先と違うときだけ置き換えてメモ（例「仮納品書の宛先：○○（根拠）」）を残す。
+    表に入ったタブには「送り先を直した」を付ける（一覧表の登録済みの行の送り先も直すため）。返り値: 置き換えた明細の数"""
     n = 0
     for it in items:
-        ov = (dest_override or {}).get(it.get("シート", ""))
+        ov = (dest_override or {}).get((it.get("ファイル", ""), it.get("シート", "")))
         if not ov or not str(ov.get("送り先", "")).strip():
             continue
         new = str(ov["送り先"]).strip()
+        it["送り先を直した"] = True
         if _clean_dest(new) != _clean_dest(it.get("発送先", "")):
             it["送り先メモ"] = ov.get("メモ") or ("仮納品書の宛先：%s" % _clean_dest(it.get("発送先", "")))
             it["発送先"] = new
             n += 1
     return n
+
+
+def mark_double(items):
+    """二重の可能性（2026-11-19 先方の希望・神谷さん決定）。同じ製品・同じロット・同じ送り先が別のタブにもある明細に
+    「二重の可能性」のメモを付ける。日付と数量は見ない（作り替えで数量が変わった古いデータも拾うため）。
+    比べるのは、このとき入れた仮納品書の中だけ（一覧表の過去の行とは比べない＝分納に付けないため）。ロットの無い行は比べない。
+    送り先は確認の表で直したあとの値で比べる。
+    タブは (ファイル, シート) で見分ける（作り替える前と後の仮納品書を両方入れると、同じ名前のタブが2つのファイルにできるため）。
+    返り値: 印を付けた明細の数"""
+    tabs = defaultdict(set)
+    key = lambda it: (normalize(it["製品名"]), normalize(it.get("Lot")), _clean_dest(it.get("発送先", "")))
+    tab_of = lambda it: (it.get("ファイル", ""), it.get("シート", ""))
+    for it in items:
+        if normalize(it.get("Lot")) and _clean_dest(it.get("発送先", "")):
+            tabs[key(it)].add(tab_of(it))
+    n = 0
+    for it in items:
+        same = tabs.get(key(it), set())
+        if len(same) > 1 and normalize(it.get("Lot")):
+            me = tab_of(it)
+            others = sorted(t for t in same if t != me)
+            names = [("%s（%s）" % (s, f) if f != me[0] else s) for f, s in others]
+            it["二重メモ"] = "二重の可能性：タブ「%s」にも同じ製品・ロット・送り先（要確認）" % "」「".join(names)
+            n += 1
+    return n
+
+
+def double_list(groups):
+    """画面に出す「二重の可能性」の行（出荷日・タブ・製品名・ロット・数量・送り先）"""
+    return [{"出荷日": g["日付"], "タブ": r.get("得意先", ""), "製品名": r["製品名"], "ロット": r["ロット"],
+             "出荷数": _qty_disp(r), "送り先": okurisaki(r)}
+            for g in groups for r in g["records"] if "二重の可能性" in (r.get("メモ") or "")]
 
 def generate(karinouhin_fileobjs, master_index, master_count=0, date_label="", dest_override=None):
     """複数の仮納品書を受け取り、出荷日ごとにグルーピングして出荷連絡表グループ群を返す。
@@ -869,12 +914,15 @@ def generate(karinouhin_fileobjs, master_index, master_count=0, date_label="", d
     items, excluded, per_file = [], [], []
     for f in karinouhin_fileobjs:
         it, ex, kd = parse_karinouhin(f)
+        for x in it:
+            x["ファイル"] = getattr(f, "name", "")   # 送り先の上書きを (ファイル, タブ) で引くため
         items += it
         excluded += ex
         per_file.append({"ファイル": getattr(f, "name", "(不明)"),
                          "明細(資材除外後)": len(it), "除外": len(ex),
                          "日付": kd.isoformat() if kd else "(取得できず)"})
-    apply_dest_override(items, dest_override)  # 送り状から決めた送り先（無ければ何もしない）
+    apply_dest_override(items, dest_override)  # 確認の表で決めた送り先（無ければ何もしない）
+    mark_double(items)                         # 二重の可能性（送り先を決めたあとで比べる）
     # 出荷日でグルーピング（手入力があれば全件をそのラベル1シートへ）
     all_dates = [it["日付"] for it in items if it.get("日付")]
     overall = Counter(all_dates).most_common(1)[0][0] if all_dates else None
@@ -906,6 +954,7 @@ def generate(karinouhin_fileobjs, master_index, master_count=0, date_label="", d
         "日付一覧": [g["日付"] for g in groups],
         "日付自動取得": bool(all_dates) and not override,
         "ファイル数": len(karinouhin_fileobjs),
+        "二重の可能性": double_list(groups),
     }
     debug = {"items": items, "excluded": excluded, "per_file": per_file}
     return groups, stats, debug

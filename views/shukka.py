@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """出荷連絡表 自動生成 — 画面「出荷連絡表を作る」（app.py から呼ばれる）
-仮納品書 + 商品マスタ をアップロード → ボタン → 単価入り出荷連絡表をダウンロード。
+仮納品書 → 送り先の確認（直せる）→ ボタン → 単価入り出荷連絡表をダウンロード＋得意先ごと出荷一覧表に登録。
 """
-import datetime
-import importlib
-import streamlit as st
-import pandas as pd
 import hashlib
+import importlib
 import io
+
+import pandas as pd
+import streamlit as st
+
 import common
 import engine
 import okurijo
@@ -17,20 +18,6 @@ importlib.reload(okurijo)
 _XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 common.apply_css()
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_master():
-    """商品マスタ（ロット別単価マスタ）をGAS Web App経由で取得し、単価索引を返す。30分キャッシュ。"""
-    import requests
-    url = st.secrets["MASTER_GAS_URL"]
-    token = st.secrets["MASTER_GAS_TOKEN"]
-    r = requests.get(url, params={"token": token}, timeout=90)
-    r.raise_for_status()
-    data = r.json()
-    if isinstance(data, dict) and data.get("error"):
-        raise RuntimeError("マスタAPIエラー: %s（トークン不一致など）" % data["error"])
-    return engine.load_master_from_rows(data["values"])
 
 
 def _detail_preview_df(groups):
@@ -52,90 +39,29 @@ def _detail_preview_df(groups):
 _md_escape = common.md_escape
 
 
-def _register_ichiran(rows, files):
-    """得意先ごと出荷一覧表のGASへ送る。返り値はGASの応答（dict）。失敗も dict で返し、例外は外に出さない。"""
-    res = common.post_ichiran({"rows": rows, "files": files})
-    if res.get("timeout"):
-        res["error"] += "登録できている可能性があります。もう一度「生成」を押しても二重には入りません。"
-    return res
-
-
-def _show_ichiran_result(res, latest=False):
-    """一覧表への登録結果を表示。登録できなかったときは必ず赤で出す（黙って欠けないように）。"""
-    if not res:
-        return
-    when = "（直前の生成分）" if latest else ""
-    if res.get("skipped"):
-        st.warning("📒 得意先ごと出荷一覧表%sには登録していません（「得意先ごと出荷一覧表にも登録する」のチェックを外して生成したため）。" % when)
-        return
-    if not res.get("ok"):
-        st.error("📒 得意先ごと出荷一覧表%sに登録できませんでした：%s" % (when, _md_escape(res.get("error", "不明なエラー"))))
-        return
-    s = res.get("summary", {})
-    det = res.get("details", {})
-    st.success("📒 得意先ごと出荷一覧表%sに登録しました：新規 %d 行／登録済みのため飛ばした %d 行"
-               % (when, s.get("added", 0), s.get("skipped", 0)))
-    c1, c2 = st.columns([4, 1])
-    c1.caption("登録先: %s（GAS %s）" % (_md_escape(res.get("sheetName", "")), _md_escape(res.get("codeVersion", ""))))
-    if str(res.get("url", "")).startswith("https://docs.google.com/"):
-        c2.link_button("一覧表を開く", res["url"])
-    if s.get("unassigned"):
-        st.warning("🔶 %d 行を「未振り分け」に置きました。一覧表で正しい得意先のシートへ行ごと移してください。" % s["unassigned"])
-        st.table(pd.DataFrame(det.get("unassigned", [])))
-    if s.get("flagged"):
-        st.warning("🔶 %d 行が「数量違いの再登録」です。一覧表の「要確認・メモ」を確かめてください。" % s["flagged"])
-        st.table(pd.DataFrame(det.get("flagged", [])))
-    if det.get("skipped"):
-        with st.expander("登録済みのため飛ばした行（%d 行）— 追加の出荷が混ざっていないか確認用" % len(det["skipped"])):
-            st.table(pd.DataFrame(det["skipped"]))
-
-
-def _okurijo_sig(pdfs, kari_files):
-    """読み取り結果を使ってよいかの目印（送り状PDFと仮納品書が同じなら同じ値）"""
-    h = hashlib.sha256()
-    for p in pdfs or []:
-        h.update(p.name.encode("utf-8"))
-        h.update(hashlib.sha256(p.getvalue()).digest())
-    for f in kari_files or []:
-        h.update(f.name.encode("utf-8"))
-        h.update(str(len(f.getvalue())).encode())
-    return h.hexdigest()
-
-
-def _ocr_via_gas(images, want_candidates):
-    """一覧表のGASに送り状の画像を送り、Google ドライブの文字読み取りの結果を受け取る"""
-    res = common.post_ichiran({"action": "ocr", "images": images, "wantCandidates": bool(want_candidates)}, timeout=180)
-    if not res.get("ok"):
-        raise RuntimeError(res.get("error", "不明なエラー"))
-    return {"texts": {r["key"]: r.get("text", "") for r in res.get("results", [])}, "candidates": res.get("candidates")}
-
-
-def _read_okurijo(pdfs, kari_files):
-    """送り状PDF（複数可）を読み、ページごとの結果（送り先の初期値つき）を session_state に置く"""
+@st.cache_data(show_spinner=False, max_entries=20)
+def _tabs_of(blobs):
+    """仮納品書（[(ファイル名, bytes)]）→ 送り先の確認の表の元（ファイル×タブごとの宛先・出荷日）"""
     items = []
-    for f in kari_files:
-        it, _, _ = engine.parse_karinouhin(io.BytesIO(f.getvalue()))
+    for name, data in blobs:
+        it, _, _ = engine.parse_karinouhin(io.BytesIO(data))
+        for x in it:
+            x["ファイル"] = name
         items += it
-    tabs = okurijo.tabs_from_items(items)
-    bar = st.progress(0.0, text="送り状を読み取っています…")
-    rows = okurijo.read_okurijo([(p.name, p.getvalue()) for p in pdfs], tabs, _ocr_via_gas,
-                                progress=lambda k, n: bar.progress(k / max(n, 1), text="送り状を読み取っています…（%d / %d ページ）" % (k + 1, n)))
-    bar.empty()
-    # 表の選択欄は前後の空白を出せないので、表示用の名前（空白を詰め、重なれば番号）と実際のタブ名を対応させる
-    labels = {}
-    for t in tabs:
-        lab = " ".join(t["タブ"].split()) or "(名前なし)"
-        base, i = lab, 2
-        while lab in labels:
-            lab = "%s（%d）" % (base, i)
-            i += 1
-        labels[lab] = t["タブ"]
-    to_label = {v: k for k, v in labels.items()}
-    for r in rows:
-        r["送り先"] = okurijo.default_dest(r)
-        r["タブ"] = to_label.get(r["タブ"], "")
-    st.session_state["okurijo"] = {"sig": _okurijo_sig(pdfs, kari_files), "rows": rows, "labels": labels}
-    st.session_state.pop("okurijo_editor", None)
+    return okurijo.tab_list(items)
+
+
+@st.cache_data(show_spinner=False, max_entries=20)
+def _read_seino(blobs):
+    return okurijo.read_seino(list(blobs))
+
+
+def _sig(*parts):
+    """入力が変わったら確認の表を作り直すための目印"""
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(repr(p).encode("utf-8"))
+    return h.hexdigest()[:16]
 
 
 def _push_history(filename, data, summary):
@@ -153,18 +79,20 @@ with st.sidebar:
     st.header("使い方")
     st.markdown(
         "1. **仮納品書**（Excel）をアップロード（**複数選択可**）\n"
-        "2. **生成**ボタンを押す（単価は商品マスタから自動取得・アップロード不要）\n"
-        "3. 表を確認して **ダウンロード**\n\n"
-        "・複数ファイル／複数シートは **出荷日ごとに別シート**で1つのExcelにまとめます\n"
-        "・同一日付の中は製品×ロットで合算します\n"
-        "・資材／残資材は自動で除外、有償サンプルは含めます\n"
-        "・**赤文字（黒との二重記載の控え）は自動で除外**し二重計上しません\n"
-        "・単価は品名＋数量（ロット閾値）で自動ひも付け\n"
-        "・引けない／曖昧な行は **🔶要確認** として表示\n"
-        "・出荷連絡表の右端に **送り先** を載せます（仮納品書の宛先。**送り状PDF**（複数可）も入れて読み取ると、送り状の届先を優先）\n"
-        "・単価は、選んだ段に単価更新日が無く、数量以下の段に更新日のある単価があれば、そちらを使います（メモに残します）\n"
-        "・生成すると **得意先ごと出荷一覧表** にも自動で登録（同じ内容は二重に入りません。入れたくないときは生成ボタンの上のチェックを外す）\n"
-        "・直近3件は画面下の **履歴** から再ダウンロード可（このセッション内のみ）"
+        "2. その日の **西濃の出荷データ**（CSV・鷺洲／西九条）があれば入れる（任意）\n"
+        "3. **送り先の確認** の表を見て、違う送り先を直す\n"
+        "4. **生成**ボタンを押して **ダウンロード**（単価は商品マスタから自動取得）\n\n"
+        "- 送り先は、西濃のデータの届け先 → 一覧表の「送り先の読み替え」→ 仮納品書の宛先 の順で決めます。"
+        "表で直すと、出荷連絡表の2シートと一覧表の送り先が全部その値になります（生成のあとに直して、もう一度生成しても一覧表に効きます）\n"
+        "- 複数ファイル／複数シートは **出荷日ごとに別シート**で1つのExcelにまとめます\n"
+        "- 同一日付の中は製品×ロットで合算します\n"
+        "- 資材／残資材は自動で除外、有償サンプルは含めます\n"
+        "- **赤文字（黒との二重記載の控え）は自動で除外**し二重計上しません\n"
+        "- 同じ製品・ロット・送り先が別のタブにもあると **二重の可能性** として要確認にします\n"
+        "- 単価は品名＋数量（ロット閾値）で自動ひも付け。引けない／曖昧な行は **🔶要確認**\n"
+        "- 生成すると **得意先ごと出荷一覧表** にも自動で登録（同じ内容は二重に入りません。入れたくないときは生成ボタンの上のチェックを外す）\n"
+        "- **追加の出荷** は、出荷連絡表の「詳細」に行を足して、左のメニュー「追加の出荷を登録する」から入れます\n"
+        "- 直近3件は画面下の **履歴** から再ダウンロード可（このセッション内のみ）"
     )
     date_label = st.text_input("出荷日（空欄なら仮納品書から自動取得）", value="",
                                help="例: 2026-06-08。空欄のままなら仮納品書の日付を自動で使います。")
@@ -173,44 +101,70 @@ kari = st.file_uploader("仮納品書（.xlsx / .xlsm）※複数選択可", typ
                         accept_multiple_files=True)
 st.caption("単価は商品マスタ（ロット別単価マスタ）から自動取得します。マスタのアップロードは不要です。")
 
-# 送り状（任意）。読み取ると、仮納品書の宛先と違うタブは送り状の届先を送り先にする（10/21 の取り決め）
-okuri_pdf = st.file_uploader("送り状PDF（仮納品書と送り状をスキャンしたもの）※任意・複数選択可", type=["pdf"], key="okuri_pdfs",
-                             accept_multiple_files=True,
-                             help="入れて「送り状を読み取る」を押すと、送り状の届先を読み取って送り先にします。"
-                                  "仮納品書の宛先と違うときは送り状を優先し、メモに残します。得意先ごとに分かれたPDFもまとめて入れられます。")
+seino = st.file_uploader("西濃の出荷データ（CSV）※任意・複数選択可", type=["csv"], key="seino_csv", accept_multiple_files=True,
+                         help="運賃請求に使っている「西濃　…(鷺洲).csv」「(西九条).csv」と同じものです。"
+                              "入れると、その日の届け先を送り先の初期値にします（仮納品書の宛先と違えば、届け先を使います）。")
+
+# 送り先の確認（2026-12-11 先方: 薬事のチェックの基準は送り状の宛先。画面で1回直せば2シートと一覧表に反映）
 dest_override = None
-if okuri_pdf and kari:
-    if st.button("📮 送り状を読み取る", help="1ページ10秒ほどかかります"):
+if kari:
+    tabs = []
+    try:
+        tabs = _tabs_of(tuple((f.name, f.getvalue()) for f in kari))
+    except Exception as e:
+        st.error("仮納品書を読めませんでした：%s" % _md_escape(str(e)))
+    shipments = None
+    if seino:
         try:
-            _read_okurijo(okuri_pdf, kari)
-        except Exception as e:  # 読み取れなくても出荷連絡表は作れる（送り先は仮納品書の宛先のまま）
-            st.error("送り状を読み取れませんでした：%s（送り先は仮納品書の宛先のまま生成できます）" % _md_escape(str(e)))
-    ok = st.session_state.get("okurijo")
-    if ok and ok["sig"] == _okurijo_sig(okuri_pdf, kari):
-        rows = ok["rows"]
-        cnt = {k: sum(1 for r in rows if r["判定"] == k) for k in ("同じ", "違う", "読めない", "タブ不明")}
-        st.markdown("#### 送り状の読み取り結果")
-        st.caption("同じ %d ／ 違う %d ／ 読めない %d ／ タブ不明 %d（%d ページ）。「違う」は送り状の届先を送り先にします。"
-                   "直したいときは「送り先」を書き換え、タブが空の行は「タブ」を選んでください（空のままの行は使いません）。"
-                   % (cnt["同じ"], cnt["違う"], cnt["読めない"], cnt["タブ不明"], len(rows)))
+            shipments = _read_seino(tuple((f.name, f.getvalue()) for f in seino))
+        except ValueError as e:
+            st.error("西濃の出荷データを読めませんでした：%s（送り先は仮納品書の宛先のまま決めます）" % _md_escape(str(e)))
+    # 送り先の読み替えは、仮納品書を入れたときに1回読んで、同じ仮納品書の間は変えない（途中で変わると表の手直しが消えるため）
+    kari_sig = _sig([(f.name, f.size) for f in kari], date_label)
+    saved = st.session_state.get("dest_rules")
+    rule_err = ""
+    if saved and saved["sig"] == kari_sig:
+        rules, rule_err = saved["rules"], saved["err"]
+    else:
+        try:
+            rules = common.fetch_dest_rules()
+        except Exception as e:   # 読めなくても送り先の表は作る（仮納品書を入れ直すと、もう一度読む）
+            rules, rule_err = [], str(e)
+        st.session_state["dest_rules"] = {"sig": kari_sig, "rules": rules, "err": rule_err}
+    fixed_date = engine.parse_date(date_label) if date_label.strip() else None
+    if fixed_date:   # 出荷日を手で入れたときは、その日の西濃のデータと比べる
+        tabs = [dict(t, 出荷日=fixed_date.isoformat()) for t in tabs]
+    rows = okurijo.suggest(tabs, shipments, okurijo.parse_rules(rules))
+    if rows:
+        st.markdown("#### 送り先の確認")
+        n_diff = sum(1 for r in rows if okurijo.norm(r["送り先"]) != okurijo.norm(r["仮納品書の宛先"]))
+        st.caption("仮納品書のタブごとの送り先です（仮納品書の宛先と違う送り先が %d 件）。違うときは「送り先」を書き換えてください。"
+                   "出荷連絡表の2シートと、得意先ごと出荷一覧表の送り先がこの値になります。" % n_diff)
+        if rule_err:
+            st.warning("一覧表の「送り先の読み替え」を読めませんでした（%s）。読み替え（宛先と届け先がいつも違う先）なしで決めています。"
+                       "送り先を確かめてください。" % _md_escape(rule_err))
+        if seino and shipments is not None and not any(s["日付"] in {r["出荷日"] for r in rows} for s in shipments):
+            st.warning("入れた西濃の出荷データに、仮納品書の日付（%s）の出荷がありません。日付の違うデータではありませんか？"
+                       % "、".join(sorted({r["出荷日"] for r in rows if r["出荷日"]})))
+        key = "dest_editor_" + _sig([(f.name, f.size) for f in kari], [(f.name, f.size) for f in (seino or [])], date_label)
         edited = st.data_editor(
-            pd.DataFrame(rows)[["ファイル", "ページ", "判定", "タブ", "仮納品書の宛先", "送り状の届先", "送り先", "一致率"]],
-            key="okurijo_editor", hide_index=True, width="stretch",
-            disabled=["ファイル", "ページ", "判定", "仮納品書の宛先", "送り状の届先", "一致率"],
+            pd.DataFrame(rows)[["出荷日", "ファイル", "タブ", "仮納品書の宛先", "送り先", "根拠"]],
+            key=key, hide_index=True, width="stretch",
+            disabled=["出荷日", "ファイル", "タブ", "仮納品書の宛先", "根拠"],
             column_config={
-                "タブ": st.column_config.SelectboxColumn("タブ", options=[""] + list(ok["labels"]), help="この送り状がどの仮納品書のタブか"),
-                "送り先": st.column_config.TextColumn("送り先（使う値）", help="出荷連絡表と一覧表に載せる送り先"),
-                "一致率": st.column_config.NumberColumn("一致率", help="読めた名前と、得意先などの既知の名前の近さ。0 は初めて見る名前（要確認）", format="%.2f"),
+                "出荷日": st.column_config.TextColumn("出荷日", width="small"),
+                "ファイル": st.column_config.TextColumn("ファイル", width="small"),
+                "タブ": st.column_config.TextColumn("タブ", width="medium"),
+                "仮納品書の宛先": st.column_config.TextColumn("仮納品書の宛先", width="medium"),
+                "送り先": st.column_config.TextColumn("送り先（使う値・直せる）", width="medium", help="出荷連絡表の2シートと一覧表に載せる送り先"),
+                "根拠": st.column_config.TextColumn("根拠", width="medium", help="送り先をどこから決めたか"),
             })
-        merged = [dict(r, タブ=ok["labels"].get(e["タブ"] or "", ""), 送り先=e["送り先"] or "")
-                  for r, e in zip(rows, edited.to_dict("records"))]
-        dest_override = okurijo.decide(merged)
-        used = {m["タブ"] for m in merged}
-        missing = [lab for lab, t in ok["labels"].items() if t not in used]
-        if missing:
-            st.caption("送り状が見つからなかったタブ（仮納品書の宛先のまま）：" + "、".join(_md_escape(t) for t in missing))
-    elif ok:
-        st.caption("送り状PDFか仮納品書が変わりました。もう一度「送り状を読み取る」を押してください。")
+        # この表で一度でも直したタブ（直したあと宛先に戻したときも、一覧表の送り先を戻すため）
+        touched = st.session_state.setdefault("touched_" + key, set())
+        for r, ed in zip(rows, edited["送り先"].tolist()):
+            if okurijo.norm(ed or "") != okurijo.norm(r["送り先"]):
+                touched.add((r["ファイル"], r["タブ"]))
+        dest_override = okurijo.to_override(rows, edited["送り先"].tolist(), touched)
 
 # 一覧表への登録は初期値オン（付け忘れが請求漏れの元になるため）。昔の日付の印刷し直しなど、入れたくないときだけ外す
 register_ichiran = st.checkbox(
@@ -222,7 +176,7 @@ go = st.button("🚀 出荷連絡表を生成", type="primary", disabled=not kar
 if go and kari:
     try:
         with st.spinner("商品マスタを取得中…"):
-            master_index, master_count = _fetch_master()
+            master_index, master_count = common.fetch_master()
     except Exception as e:
         st.error(f"商品マスタの取得に失敗しました（Secrets の MASTER_GAS_URL / MASTER_GAS_TOKEN をご確認ください）: {e}")
         st.stop()
@@ -247,9 +201,13 @@ if go and kari:
         st.info(f"🗂 複数の出荷日（{', '.join(dates)}）を検出 → **日付ごとに別シート**で1つのExcelにまとめました。")
 
     if stats["要確認 行数"]:
-        st.warning(f"🔶 {stats['要確認 行数']} 行が「要確認」です（単価未取得・数量帯外・名前衝突など）。下表の該当行をご確認ください。")
+        st.warning(f"🔶 {stats['要確認 行数']} 行が「要確認」です（単価未取得・数量帯外・名前衝突・二重の可能性など）。下表の該当行をご確認ください。")
     else:
         st.success("✅ すべての行で単価をひも付けできました。")
+    if stats.get("二重の可能性"):
+        st.warning("🔶 二重の可能性：同じ製品・ロット・送り先が、別のタブにもあります（%d 行）。仮納品書を作り替えたときの消し忘れでないか確かめてください。"
+                   "行は消していません。" % len(stats["二重の可能性"]))
+        st.table(pd.DataFrame(stats["二重の可能性"]))
 
     # ダウンロード（日付ごとのシートを持つ1ブック）
     bio = engine.to_workbook(groups)
@@ -269,11 +227,11 @@ if go and kari:
             ich_res = {"ok": False, "error": ich_problem}
         else:
             with st.spinner("得意先ごと出荷一覧表に登録中…"):
-                ich_res = _register_ichiran(ich_rows, [getattr(f, "name", "") for f in kari])
+                ich_res = common.register_ichiran(ich_rows, [getattr(f, "name", "") for f in kari])
     except Exception as e:  # 一覧表側の不具合で出荷連絡表の画面まで止めない
         ich_res = {"ok": False, "error": "登録の準備中に想定外のエラーが起きました（%s）。" % type(e).__name__}
     st.session_state["ichiran_result"] = ich_res
-    _show_ichiran_result(ich_res)
+    common.show_ichiran_result(ich_res)
 
     # プレビュー＝ダウンロードの「詳細シート」と同じ内容。印刷用シートはダウンロードにのみ入る。
     st.markdown("#### 内容プレビュー（＝詳細シートと同じ。ダウンロードには別途『印刷用シート（実物フォーマット）』も入ります）")
@@ -290,8 +248,9 @@ if go and kari:
         st.markdown("**② 除外した行（資材／残資材・赤文字の控え・応急処置タブの写し）** — ※数量なしは除外せず、上の出荷連絡表に「要確認」で表示します")
         st.table(pd.DataFrame(debug["excluded"]) if debug["excluded"] else pd.DataFrame({"(なし)": []}))
 else:
-    st.info("仮納品書をアップロードすると「生成」できます（単価は商品マスタから自動取得）。")
-    _show_ichiran_result(st.session_state.get("ichiran_result"), latest=True)
+    if not kari:
+        st.info("仮納品書をアップロードすると「生成」できます（単価は商品マスタから自動取得）。")
+    common.show_ichiran_result(st.session_state.get("ichiran_result"), latest=True)
 
 # ===== 履歴（このセッションの直近3件・サーバー保存なし）=====
 _hist = st.session_state.get("history", [])
